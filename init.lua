@@ -8,6 +8,8 @@ local ONEDRIVE_DST = "/Volumes/Grey Samsung/OneDrive"
 local LOG_PATH      = os.getenv("HOME") .. "/Library/Logs/onedrive-sync.log"
 local LAST_SYNC_PATH = os.getenv("HOME") .. "/Library/Logs/onedrive-sync-lastrun.txt"
 local RCLONE       = "/opt/homebrew/bin/rclone"  -- adjust if `which rclone` differs
+local POWER_CONTROL = "/Users/tmault/dev/power/usb-control.sh"
+local POWER_UHUBCTL = "/opt/homebrew/bin/uhubctl"
 
 -- ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -26,6 +28,10 @@ end
 local function isCalDigitConnected()
     local info = hs.execute("system_profiler SPThunderboltDataType 2>/dev/null")
     return info and info:find("CalDigit") ~= nil
+end
+
+local function isHomeDeskConnected()
+    return isCalDigitConnected() and #hs.screen.allScreens() > 1
 end
 
 -- ── once-per-day guard ───────────────────────────────────────────────────────
@@ -117,8 +123,9 @@ local volumeWatcher = hs.fs.volume.new(function(event, info)
     startSync()
 end)
 
-volumeWatcher:start()
-log("Hammerspoon OneDrive watcher started.")
+-- Mount-triggered backup/sync is disabled. The manual hotkey below still works.
+-- volumeWatcher:start()
+log("Hammerspoon OneDrive mount watcher disabled.")
 
 -- ── manual trigger (optional) ────────────────────────────────────────────────
 -- Press ⌥⌘S to trigger sync manually regardless of how the drive was connected.
@@ -166,6 +173,82 @@ updateAmethyst()
 local screenWatcher = hs.screen.watcher.new(updateAmethyst)
 screenWatcher:start()
 
+-- ── Desk device power-on on home desk appearance ─────────────────────────────
+-- When the Mac appears at the home desk, make sure the XLR and StreamDeck are on.
+
+local homeDeskWasConnected = isHomeDeskConnected()
+local lastDeskPowerOnAt = 0
+local deskPowerTask = nil
+local DESK_POWER_ON_COOLDOWN = 120
+local DESK_POWER_ALIASES = { "xlr", "streamdeck" }
+
+local function powerCommand(action, alias)
+    return string.format(
+        "POWER_UHUBCTL=%q %q %q %q",
+        POWER_UHUBCTL,
+        POWER_CONTROL,
+        action,
+        alias
+    )
+end
+
+local function powerOnDeskDevices(reason)
+    if deskPowerTask and deskPowerTask:isRunning() then
+        log("Desk device power-on already running, skipping.")
+        return
+    end
+
+    log("Home desk appeared — making sure XLR and StreamDeck are powered on.")
+
+    local index = 1
+    local function powerOnNext()
+        local alias = DESK_POWER_ALIASES[index]
+        if not alias then
+            deskPowerTask = nil
+            notify("Desk Power", "XLR and StreamDeck are powered on.")
+            return
+        end
+
+        deskPowerTask = hs.task.new("/bin/zsh", function(exitCode, stdout, stderr)
+            if exitCode == 0 then
+                log("Power-on succeeded for " .. alias .. " (" .. reason .. ").")
+            else
+                log("Power-on failed for " .. alias .. " (exit " .. exitCode .. "): " .. (stderr or stdout or ""))
+            end
+            index = index + 1
+            powerOnNext()
+        end, { "-lc", powerCommand("on", alias) })
+
+        deskPowerTask:start()
+    end
+
+    powerOnNext()
+end
+
+local function powerOnDeskDevicesOnAppearance()
+    local homeDeskConnected = isHomeDeskConnected()
+
+    if homeDeskConnected and not homeDeskWasConnected then
+        local now = os.time()
+        if now - lastDeskPowerOnAt >= DESK_POWER_ON_COOLDOWN then
+            lastDeskPowerOnAt = now
+            powerOnDeskDevices("home desk appeared")
+        else
+            log("Home desk appeared but power-on cooldown is active, skipping.")
+        end
+    end
+
+    homeDeskWasConnected = homeDeskConnected
+end
+
+local function powerOnDeskDevicesOnScreenChange()
+    powerOnDeskDevicesOnAppearance()
+    hs.timer.doAfter(3, powerOnDeskDevicesOnAppearance)
+end
+
+local deskPowerScreenWatcher = hs.screen.watcher.new(powerOnDeskDevicesOnScreenChange)
+deskPowerScreenWatcher:start()
+
 -- ── StreamDeck power-off on monitor disconnect ────────────────────────────────
 -- When the external monitor is unplugged but the Mac is still on AC power,
 -- run `power streamdeck off` so the StreamDeck powers down with the desk.
@@ -180,7 +263,7 @@ local function streamDeckOnMonitorChange()
             if exitCode ~= 0 then
                 log("StreamDeck power-off failed (exit " .. exitCode .. "): " .. (stderr or ""))
             end
-        end, { "-lc", "sudo /Users/tmault/dev/power/usb-control.sh streamdeck off" }):start()
+        end, { "-lc", powerCommand("off", "streamdeck") }):start()
     end
 end
 
