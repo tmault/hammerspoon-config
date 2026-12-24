@@ -22,8 +22,14 @@ jobs:
           import re
           import sys
 
+          head_ref = os.environ["HEAD_REF"]
+          # Dependabot, Renovate and GitHub's Revert button choose their own names.
+          if re.match(r"(?:dependabot|renovate)/|revert-\d+-", head_ref):
+              print("::notice::Automated or revert branch; naming policy skipped.")
+              sys.exit()
+
           types = r"feat|bug|docs|refactor|chore|test|ci"
-          branch = re.fullmatch(rf"({types})/[a-z0-9]+(?:-[a-z0-9]+)*", os.environ["HEAD_REF"])
+          branch = re.fullmatch(rf"({types})/[a-z0-9]+(?:-[a-z0-9]+)*", head_ref)
           title = re.fullmatch(rf"({types}): \S[^\r\n]*", os.environ["PR_TITLE"])
           errors = []
           if not branch:
